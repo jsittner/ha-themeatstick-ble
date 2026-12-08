@@ -1,0 +1,73 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "bluetooth_confirm": {
+        "description": "Add this MeatStick probe ({name}) to Home Assistant?"
+      },
+      "user": {
+        "description": "Pick a discovered MeatStick probe.",
+        "data": {
+          "address": "Device"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Device is already configured",
+      "no_devices_found": "No MeatStick probes discovered. Make sure the probe is powered on and in range of a Bluetooth adapter.",
+      "not_supported": "This Bluetooth device does not look like a MeatStick."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MeatStick device settings",
+        "description": "Device: {address}\nCurrent role: {current_role}\n\nAn Xtender/BR500 bridge rebroadcasts probe data under its own MAC. Automatic classification cannot always tell the two apart. Toggle this on if this entry is a Xtender rather than a probe; the integration will reload with the correct coordinator and entity set.",
+        "data": {
+          "is_xtender": "This is an Xtender / BR500 bridge"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "probe": { "name": "Probe temperature" },
+      "probe_a": { "name": "Internal A" },
+      "probe_b": { "name": "Internal B" },
+      "probe_s": { "name": "Internal S" },
+      "ambient": { "name": "Ambient" },
+      "status": {
+        "name": "Session status",
+        "state": {
+          "streaming": "Streaming",
+          "beacon_only": "Beacon only",
+          "unavailable": "Unavailable"
+        }
+      },
+      "rssi": { "name": "Signal strength" },
+      "gatt_notifications": { "name": "GATT samples received" },
+      "gatt_lag": { "name": "GATT lag" },
+      "cook_elapsed": { "name": "Cook elapsed" },
+      "battery": { "name": "Battery" },
+      "color": { "name": "Color" },
+      "model_num": { "name": "Model number" }
+    },
+    "number": {
+      "target_internal": { "name": "Target internal" },
+      "early_warning_offset": { "name": "Early warning offset" },
+      "ambient_min": { "name": "Ambient min" },
+      "ambient_max": { "name": "Ambient max" }
+    },
+    "binary_sensor": {
+      "cook_active": { "name": "Cook active" },
+      "target_reached": { "name": "Target reached" },
+      "early_warning_reached": { "name": "Early warning reached" },
+      "ambient_in_range": { "name": "Ambient out of range" },
+      "reachable": { "name": "Reachable" }
+    },
+    "button": {
+      "start_cook": { "name": "Start cook" },
+      "end_cook": { "name": "End cook" }
+    }
+  }
+}
