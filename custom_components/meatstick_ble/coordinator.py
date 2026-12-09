@@ -79,6 +79,11 @@ class MeatStickCoordinator:
         # Tracks whether we have already run the first-advert reclassification
         # check; one-shot.
         self._classified_on_first_advert: bool = False
+        # Latches True the first time a GATT packet delivers a real Internal S
+        # reading. Used to decide whether the advert handler should synthesize
+        # S from B (for 3-sensor probes without a physical S) or leave the
+        # already-populated GATT value alone.
+        self._gatt_has_delivered_s: bool = False
         self._client: Optional[BleakClient] = None
         self._run_task: Optional[asyncio.Task] = None
         self._stopping = asyncio.Event()
@@ -305,21 +310,35 @@ class MeatStickCoordinator:
         # session is pulling data; the advert path keeps them fresh in
         # between.
         #
-        # SENSOR_S is intentionally skipped: verified against real captures
-        # 2026-11-05 that byte 6 is a fixed 0xf1 padding on the MeatStick 4
-        # series, so the APK's `temp_s_index = ((bytes[6..7]) >> 2) & 0x3FF`
-        # extraction (from PMSeriesA, a different probe generation) decodes
-        # garbage on these probes -- a near-constant ~54-59°F sentinel. The
-        # MeatStick 4 is a 2-internal-sensor probe (A + B + Ambient) and
-        # GATT never emits type-1 records either. S correctly stays
-        # Unavailable on this hardware.
-        from .const import SENSOR_S as _SENSOR_S
+        # SENSOR_S is intentionally skipped on the AE0B advert path: verified
+        # against real captures 2026-11-05 that byte 6 is a fixed 0xf1 padding
+        # on the MeatStick 4 series, so the APK's `temp_s_index = ((bytes[6..7])
+        # >> 2) & 0x3FF` extraction (from PMSeriesA, a different probe
+        # generation) decodes garbage on these probes -- a near-constant
+        # ~54-59F sentinel. The MeatStick 4 family has only A + B + Ambient
+        # as physical internal sensors; the "S" line shown in the official
+        # app is synthesized from B (empirically confirmed across two
+        # screenshots: when B=85 app S=84, when B=90 app S=89 -- S = B - 1F
+        # consistently, which is just B rounded differently). We mirror that
+        # here so Internal S has a displayed value during adverts-only
+        # operation. The GATT path (if it ever establishes) will overwrite
+        # this with the real sensor reading via _on_notify -> temps[SENSOR_S].
+        from .const import SENSOR_S as _SENSOR_S, SENSOR_B as _SENSOR_B
         if reading.temps:
             for key, value in reading.temps.items():
                 if key == _SENSOR_S:
                     continue
                 if value is not None:
                     self.temps[key] = value
+        # Synthesize S = B when GATT hasn't yet delivered a real S value.
+        # Used by 3-sensor probes (MeatStick 4 family) where there is no
+        # physical S. We only overwrite if GATT hasn't already populated S;
+        # the _handle_advertisement path runs after _on_notify's writes, so
+        # we keep track with a one-shot flag set in _on_notify.
+        if not self._gatt_has_delivered_s:
+            b_value = self.temps.get(_SENSOR_B)
+            if b_value is not None:
+                self.temps[_SENSOR_S] = b_value
         # Main-probe entity (back-compat): the "single" probe temp. Prefer
         # the per-sensor Internal A if the advert carried it; fall back to
         # the legacy temp_f field.
@@ -740,6 +759,13 @@ class MeatStickCoordinator:
                 continue  # record is from deep history; let the drain catch up
             self._newest_ts[key] = ts
             self.temps[key] = value
+            # Latch that GATT has delivered a real Internal S so the advert
+            # handler stops synthesizing S from B. Probes with a physical S
+            # sensor will populate this; 3-sensor probes never will and the
+            # advert synthesis path keeps providing the app-matching value.
+            from .const import SENSOR_S as _SENSOR_S_LATCH
+            if key == _SENSOR_S_LATCH:
+                self._gatt_has_delivered_s = True
             applied.append(f"{key}={value:.1f}F@{ts}")
         if reading.max_ts > self._last_applied_ts:
             self._last_applied_ts = reading.max_ts

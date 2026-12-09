@@ -1,14 +1,14 @@
 {
   "domain": "meatstick_ble",
   "name": "MeatStick BLE",
-  "version": "0.4.3",
-  "codeowners": ["@jsittner"],
+  "version": "0.4.4",
+  "codeowners": ["@jonsittner"],
   "config_flow": true,
   "dependencies": ["bluetooth_adapters"],
-  "documentation": "https://github.com/jsittner/ha-themeatstick-ble",
+  "documentation": "https://github.com/jonsittner/meatstick_ble",
   "integration_type": "device",
   "iot_class": "local_push",
-  "issue_tracker": "https://github.com/jsittner/ha-themeatstick-ble/issues",
+  "issue_tracker": "https://github.com/jonsittner/meatstick_ble/issues",
   "bluetooth": [
     {
       "service_data_uuid": "0000ae0b-0000-1000-8000-00805f9b34fb",
