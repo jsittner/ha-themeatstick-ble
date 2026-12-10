@@ -1,143 +1,157 @@
-"""Status/diagnostics sensors for an Xtender/BR500 bridge.
+"""Status/diagnostics sensors for an Xtender/relay device (v0.5.0 hub).
 
-An Xtender is a piece of infrastructure, not a probe, so its device page
-shows only enough to let the user confirm it's doing its job:
-
-  - Signal strength (RSSI at the proxy -- Xtenders are plug-powered and
-    usually have better signal than battery probes in metal enclosures)
-  - Xtender SDK number (parsed from its BLE local name chars 20-21)
-  - Currently-shadowing probe id (the 4-hex-char StickMac it was last
-    seen rebroadcasting)
-  - Forwarded / Orphan advert counters (did we successfully route its
-    adverts to a registered probe entity, or did they land unmatched?)
-
-Nothing here duplicates the probe's A/B/S/Ambient sensors; those live on
-the probe entity, populated via XtenderCoordinator.apply_relayed_advert.
+Shows only infrastructure info about the Xtender itself: signal strength,
+SDK digit, which StickMac it most recently rebroadcast, color of that
+shadowed probe, forwarded/orphan counters, and GATT status (whether the
+hub managed to open a NUS subscription). Probe temperatures appear on the
+per-child device nested beneath this one, not here.
 """
 from __future__ import annotations
-
-from dataclasses import dataclass
-from typing import Callable, Optional
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
-    SensorEntityDescription,
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory, SIGNAL_STRENGTH_DECIBELS_MILLIWATT
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .xtender_coordinator import XtenderCoordinator
+from .xtender_hub import XtenderHub
 
 
-@dataclass(frozen=True)
-class XtenderSensorDescription(SensorEntityDescription):
-    """Wraps a value-getter so the generic entity class can read it."""
-
-    value_fn: Optional[Callable[[XtenderCoordinator], object]] = None
-
-
-def _xtender_model(coord: XtenderCoordinator) -> str:
-    """DeviceInfo.model string for the Xtender device page."""
-    if coord.xtender_sdk is not None:
-        return f"MeatStick Xtender (SDK {coord.xtender_sdk})"
+def _xtender_model(hub: XtenderHub) -> str:
+    if hub.xtender_sdk is not None:
+        return f"MeatStick Xtender (SDK {hub.xtender_sdk})"
     return "MeatStick Xtender"
 
 
-SENSOR_DESCRIPTIONS: tuple[XtenderSensorDescription, ...] = (
-    XtenderSensorDescription(
-        key="rssi",
-        name="Signal strength",
-        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
-        state_class=SensorStateClass.MEASUREMENT,
-        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda c: c.rssi,
-    ),
-    XtenderSensorDescription(
-        key="xtender_sdk",
-        name="SDK",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda c: c.xtender_sdk,
-    ),
-    XtenderSensorDescription(
-        key="shadowing_stick_mac",
-        name="Shadowing probe",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda c: c.last_stick_mac,
-    ),
-    XtenderSensorDescription(
-        key="shadowed_color",
-        name="Shadowed probe color",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda c: c.shadowed_color,
-    ),
-    XtenderSensorDescription(
-        key="forwarded_adverts",
-        name="Forwarded adverts",
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda c: c.forwarded,
-    ),
-    XtenderSensorDescription(
-        key="orphan_adverts",
-        name="Orphan adverts",
-        state_class=SensorStateClass.TOTAL_INCREASING,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=lambda c: c.orphan,
-    ),
-)
-
-
-async def async_setup_xtender_entities(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
-) -> None:
-    coordinator: XtenderCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(
-        XtenderSensor(coordinator, entry, desc) for desc in SENSOR_DESCRIPTIONS
-    )
-
-
-class XtenderSensor(SensorEntity):
-    """A single diagnostic sensor on an Xtender device."""
-
+class _XtenderEntityBase(SensorEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
 
-    def __init__(
-        self,
-        coordinator: XtenderCoordinator,
-        entry: ConfigEntry,
-        description: XtenderSensorDescription,
-    ) -> None:
-        self.coordinator = coordinator
-        self.entity_description = description
-        self._desc = description
-        self._attr_unique_id = f"{coordinator.address}_{description.key}"
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry, key: str, name: str) -> None:
+        self._hub = hub
+        self._attr_unique_id = f"{hub.address}_{key}"
+        self._attr_name = name
         self._attr_device_info = DeviceInfo(
-            connections={(CONNECTION_BLUETOOTH, coordinator.address)},
-            identifiers={(DOMAIN, coordinator.address)},
+            connections={(CONNECTION_BLUETOOTH, hub.address)},
+            identifiers={(DOMAIN, hub.address)},
             manufacturer="Soma Labs",
             name=entry.title,
-            model=_xtender_model(coordinator),
+            model=_xtender_model(hub),
         )
 
     async def async_added_to_hass(self) -> None:
-        self.async_on_remove(self.coordinator.add_listener(self._handle_update))
+        self.async_on_remove(self._hub.add_listener(self._handle_update))
 
     @callback
     def _handle_update(self) -> None:
         self.async_write_ha_state()
 
+
+class XtenderRssiSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = SIGNAL_STRENGTH_DECIBELS_MILLIWATT
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "rssi", "Signal strength")
+
     @property
-    def native_value(self) -> object:
-        if self._desc.value_fn is None:
+    def native_value(self) -> int | None:
+        return self._hub.rssi
+
+
+class XtenderShadowingSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "shadowing_stick_mac", "Shadowing probe")
+
+    @property
+    def native_value(self) -> str | None:
+        return self._hub.last_shadowed
+
+
+class XtenderShadowedColorSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "shadowed_color", "Shadowed probe color")
+
+    @property
+    def native_value(self) -> str | None:
+        sm = self._hub.last_shadowed
+        if sm is None:
             return None
-        return self._desc.value_fn(self.coordinator)
+        child = self._hub.children.get(sm)
+        return child.color_name if child else None
+
+
+class XtenderForwardedSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "forwarded_adverts", "Forwarded adverts")
+
+    @property
+    def native_value(self) -> int:
+        return self._hub.forwarded
+
+
+class XtenderOrphanSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "orphan_adverts", "Orphan adverts")
+
+    @property
+    def native_value(self) -> int:
+        return self._hub.orphan
+
+
+class XtenderSdkSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "xtender_sdk", "SDK")
+
+    @property
+    def native_value(self) -> int | None:
+        return self._hub.xtender_sdk
+
+
+class XtenderGattStatusSensor(_XtenderEntityBase):
+    """Whether the hub has an active NUS GATT subscription on the Xtender."""
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "gatt_status", "GATT status")
+
+    @property
+    def native_value(self) -> str:
+        if self._hub.gatt_connected:
+            return "connected"
+        if self._hub.gatt_last_error == "no_nus":
+            return "no_service"
+        if self._hub.gatt_last_error:
+            return "error"
+        return "disconnected"
+
+
+class XtenderGattNotificationsSensor(_XtenderEntityBase):
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    def __init__(self, hub: XtenderHub, entry: ConfigEntry) -> None:
+        super().__init__(hub, entry, "gatt_notifications", "GATT notifications")
+
+    @property
+    def native_value(self) -> int:
+        return self._hub.gatt_notifications

@@ -1,19 +1,9 @@
 """MeatStick BLE integration for Home Assistant.
 
-v0.4.0: Each config entry now carries a role (probe or xtender). We choose
-the coordinator class and the platform set based on that role.
-
-Probe entries still do the familiar thing: GATT handshake, cook state,
-A/B/S/Ambient sensors, cook buttons. Xtender entries behave differently --
-they expose status-only diagnostic entities (signal, model, SDK, the
-StickMac they're currently shadowing) and route any sensor data they
-receive to the probe entity that owns that StickMac. Full shadow-routing
-and GATT-fallback wiring lands in v0.4.1; this release introduces the
-classification + registry plumbing it needs.
-
-Legacy entries without CONF_ROLE are assumed to be probes (backward
-compatibility). A future startup migration can detect ones whose devices
-turn out to be Xtenders and reclassify them in-place.
+v0.5.0: Xtender-as-hub. One config entry for the Xtender; each probe it
+shadows appears as a child HA device nested under it via `via_device`.
+Legacy probe config entries continue to work for people who plug a probe
+in directly without an Xtender.
 """
 from __future__ import annotations
 
@@ -27,10 +17,17 @@ from homeassistant.components.bluetooth import (
     async_last_service_info,
 )
 
-from .const import CONF_ROLE, CONF_STICK_MAC, CONF_XTENDER_SDK, DOMAIN, ROLE_PROBE, ROLE_XTENDER
+from .const import (
+    CONF_ROLE,
+    CONF_STICK_MAC,
+    CONF_XTENDER_SDK,
+    DOMAIN,
+    ROLE_PROBE,
+    ROLE_XTENDER,
+)
 from .coordinator import MeatStickCoordinator
 from .device_classifier import DeviceRole, classify
-from .xtender_coordinator import XtenderCoordinator
+from .xtender_hub import XtenderHub
 from .xtender_registry import get_xtender_registry
 
 _LOGGER = logging.getLogger(__name__)
@@ -42,13 +39,16 @@ PROBE_PLATFORMS: list[Platform] = [
     Platform.BUTTON,
 ]
 
+# v0.5.0: Xtender hub now creates per-child devices with the full sensor set.
+# Cook controls (number/button/binary_sensor) per-child are coming in v0.5.1;
+# for now Xtender entries get SENSOR only so the probe temps + diagnostics
+# appear under each child device.
 XTENDER_PLATFORMS: list[Platform] = [
     Platform.SENSOR,
 ]
 
 
 def _entry_role(entry: ConfigEntry) -> str:
-    """Return the role carried on the entry, defaulting to probe for legacy."""
     return entry.data.get(CONF_ROLE, ROLE_PROBE)
 
 
@@ -59,21 +59,7 @@ def _platforms_for(entry: ConfigEntry) -> list[Platform]:
 
 
 def _migrate_entry_role_if_needed(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reclassify legacy entries whose device turns out to be an Xtender.
-
-    v0.3.x created a config entry for every AE0B-advertising device, under
-    the (incorrect) assumption that it was always a probe. v0.4.0's
-    classifier can distinguish a BR500/Xtender rebroadcaster from a real
-    probe by parsing the BLE local name. For entries missing CONF_ROLE,
-    we do one-time classification against the most recently seen advert
-    and update the entry's data in place if the device is actually an
-    Xtender. Probes stay as-is (their default is probe).
-
-    Called from async_setup_entry before coordinator instantiation. If the
-    device isn't currently advertising, we can't classify yet and leave
-    the entry as a probe; the next entry reload after discovery will catch
-    it.
-    """
+    """Reclassify legacy entries whose device turns out to be an Xtender."""
     if CONF_ROLE in entry.data:
         return
     address = entry.unique_id
@@ -108,11 +94,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     registry = get_xtender_registry(hass)
 
     if role == ROLE_XTENDER:
-        coordinator = XtenderCoordinator(hass, address, entry, registry)
+        coordinator = XtenderHub(hass, address, entry)
     else:
         coordinator = MeatStickCoordinator(hass, address, entry=entry)
-        # Probes register themselves with the shadow registry so Xtender
-        # coordinators can route rebroadcast adverts back to them.
         stick_mac = entry.data.get("stick_mac")
         if stick_mac:
             registry.register_probe(stick_mac, coordinator)
