@@ -1,10 +1,14 @@
 {
   "domain": "meatstick_ble",
   "name": "MeatStick BLE",
-  "version": "0.4.4",
-  "codeowners": ["@jsittner"],
+  "version": "0.4.5",
+  "codeowners": [
+    "@jsittner"
+  ],
   "config_flow": true,
-  "dependencies": ["bluetooth_adapters"],
+  "dependencies": [
+    "bluetooth_adapters"
+  ],
   "documentation": "https://github.com/jsittner/ha-themeatstick-ble",
   "integration_type": "device",
   "iot_class": "local_push",
@@ -15,5 +19,8 @@
       "connectable": true
     }
   ],
-  "requirements": ["bleak>=0.22.0", "bleak-retry-connector>=3.5.0"]
+  "requirements": [
+    "bleak>=0.22.0",
+    "bleak-retry-connector>=3.5.0"
+  ]
 }

@@ -43,6 +43,23 @@ _LOGGER = logging.getLogger(__name__)
 UpdateListener = Callable[[], None]
 
 
+def _extract_stick_mac(local_name: Optional[str]) -> Optional[str]:
+    """Pull the 4-hex-char StickMac from a probe/xtender-rebroadcast BLE name.
+
+    Mirrors device_classifier._parse_stick_mac: a probe's local name is
+    'f169346'-shaped, chars 3-7 ('9346') being the StickMac. The Xtender
+    rebroadcasts under the same name as whichever probe it's currently
+    shadowing, so parsing chars 3-7 on each advert gives us the live
+    identity of the shadowed probe -- which is what we route by.
+    """
+    if not local_name or len(local_name) < 7:
+        return None
+    candidate = local_name[3:7]
+    if all(c in "0123456789abcdefABCDEF" for c in candidate):
+        return candidate.lower()
+    return None
+
+
 class XtenderCoordinator:
     """Status + advert-relay coordinator for an Xtender bridge."""
 
@@ -136,17 +153,32 @@ class XtenderCoordinator:
         self.shadowed_color = reading.color_name
         self.shadowed_model = reading.model
 
-        # Route to the probe coordinator by StickMac. The StickMac isn't
-        # in the AE0B payload -- it's in the BLE local name, which we
-        # captured at discovery and persisted on the config entry. For
-        # Phase 1 we use that stored value. Phase 2 will do live shadow
-        # detection by payload matching across coordinators.
-        target_stick_mac = self.last_stick_mac or ""
-        probe = self._registry.lookup_probe(target_stick_mac)
+        # Route to the probe coordinator by StickMac.
+        #
+        # v0.4.5: the TC810EX (and similar BLE repeaters) rebroadcasts
+        # whichever probe is currently nearby and active. The BLE device
+        # name on each rebroadcast carries the SHADOWED probe's serial --
+        # chars 3-7 are its StickMac. So we must re-derive the StickMac
+        # from every advert's name, not use the (at-config-time) stored
+        # value: a config-stored StickMac would permanently pin the
+        # Xtender to one probe and silently orphan adverts when the
+        # Xtender switches to shadowing a different probe mid-cook (e.g.
+        # when Jon starts a Black cook after a Yellow cook).
+        #
+        # Fall back to the stored StickMac only if the current advert
+        # has no parseable name (bare beacons without a local name).
+        live_stick_mac = _extract_stick_mac(service_info.name) or (
+            self.last_stick_mac or ""
+        )
+        probe = self._registry.lookup_probe(live_stick_mac)
         if probe is not None:
             probe.apply_relayed_advert(service_info)
             self.forwarded += 1
-            self._registry.note_xtender_shadowing(self.address, target_stick_mac)
+            # Track the latest shadowed StickMac for the diagnostic
+            # "Shadowing probe" sensor so Jon can see which probe the
+            # Xtender is currently relaying at a glance.
+            self.last_stick_mac = live_stick_mac
+            self._registry.note_xtender_shadowing(self.address, live_stick_mac)
         else:
             self.orphan += 1
 
