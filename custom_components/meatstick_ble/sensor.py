@@ -373,13 +373,17 @@ def _child_device_info(
     the Devices tree. The child's visible name is "MeatStick <Color> <stick_mac>"
     so Jon can identify it at a glance.
     """
-    color = child.color_name or "Probe"
-    name = f"MeatStick {color} ({child.stick_mac})"
+    if child.color_name:
+        name = f"MeatStick {child.color_name} ({child.stick_mac})"
+        model = f"MeatStick {child.color_name}"
+    else:
+        name = f"MeatStick ({child.stick_mac})"
+        model = "MeatStick"
     return DeviceInfo(
         identifiers={(DOMAIN, child.child_identifier)},
         manufacturer="Soma Labs",
         name=name,
-        model=f"MeatStick {color}" if child.color_name else "MeatStick",
+        model=model,
         via_device=(DOMAIN, hub.address),
     )
 

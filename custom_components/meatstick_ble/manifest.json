@@ -1,7 +1,7 @@
 {
   "domain": "meatstick_ble",
   "name": "MeatStick BLE",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "codeowners": ["@jsittner"],
   "config_flow": true,
   "dependencies": ["bluetooth_adapters"],

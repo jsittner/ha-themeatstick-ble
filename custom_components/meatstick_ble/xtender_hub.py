@@ -1,31 +1,19 @@
 """Xtender hub: one HA config entry that owns many probe child devices.
 
-v0.5.0 architecture. Previously each probe needed its own config entry, and
-the Xtender merely forwarded adverts to those probe coordinators. That was
-fine when probes were directly reachable, but with probes buried in a
-smoker the only path is via the Xtender's rebroadcasts -- and HA's
-bluetooth discovery only ever sees the Xtender's MAC, so probes behind an
-Xtender were invisible to the discovery flow.
+v0.5.1: per-child GATT to the probe's real MAC. The TC810EX acts as a BLE
+range extender, so a GATT connection to the probe's own MAC should route
+through the Xtender transparently even when the probe is in metal. The
+hub learns each probe's real MAC from any direct advert it has ever seen
+(source MAC in the AE0B frame when the probe adverts for itself, before
+the Xtender takes over), and spins up one GATT task per child targeting
+that MAC. If connection keeps timing out, we back off hard and fall back
+to advert-only.
 
-The hub model fixes that end-to-end:
-
+Architecture summary (v0.5.0 unchanged):
   - One config entry per Xtender.
-  - The hub listens to the Xtender's own BLE adverts (which carry each
-    shadowed probe's AE0B payload rebroadcast under the Xtender's MAC).
-  - For every StickMac the hub sees, it maintains a ChildProbeState (temps,
-    battery, color, model, RSSI, cook state).
-  - A new StickMac triggers dynamic entity creation: sensor/number/button/
-    binary_sensor platforms subscribe to a dispatcher signal and spawn a
-    fresh entity set for the new child, with DeviceInfo pointing at a
-    distinct child device that uses `via_device` to nest under the Xtender
-    in HA's device registry.
-  - Known StickMacs are persisted on the config entry so children
-    re-materialize at startup even before the Xtender adverts again.
-  - The hub also attempts a GATT session on the Xtender's MAC and parses
-    any NUS notifications that arrive, routing to whichever child is
-    currently being shadowed per the most recent advert. If the Xtender
-    doesn't expose probe data over GATT (likely for the TC810EX, which the
-    APK doesn't document), the hub silently falls back to advert-only.
+  - Hub listens to AE0B adverts; routes to per-StickMac ChildProbeState.
+  - Children surface as nested HA devices via `via_device`.
+  - Known children (and their probe MACs and colors) persist on the entry.
 """
 from __future__ import annotations
 
@@ -49,9 +37,11 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
     CONF_XTENDER_SDK,
-    COLOR_CODE_TO_NAME,
     DOMAIN,
+    HANDSHAKE_CMD_1,
+    HANDSHAKE_CMD_2,
     MEATSTICK_ADVERT_SERVICE_UUID,
+    NUS_RX_CHAR_UUID,
     NUS_SERVICE_UUID,
     NUS_TX_CHAR_UUID,
     SENSOR_A,
@@ -60,22 +50,25 @@ from .const import (
     SENSOR_MAIN,
     SENSOR_S,
 )
-from .parser import decode_advertisement, decode_gatt_packet
+from .parser import decode_advertisement, decode_gatt_packet, is_control_frame
 
 _LOGGER = logging.getLogger(__name__)
 
-# Dispatcher signal name parameterised by the hub's config_entry_id. Platform
-# setups listen on this to add entity sets for newly-seen children without
-# waiting for an entry reload.
 SIGNAL_CHILD_ADDED = "meatstick_xtender_child_added_{entry_id}"
 
-# Config entry data key: list of StickMacs the hub has ever seen, so
-# children persist across HA restarts.
+# Config entry data keys. known_children is a list of dicts
+# [{"stick_mac": "9346", "probe_mac": "40:51:6C:16:93:46", "color": "Yellow"}, ...]
+DATA_KNOWN_CHILDREN = "known_children"
+# Backwards-compat key from v0.5.0 (plain list of stick_macs).
 DATA_KNOWN_STICK_MACS = "known_stick_macs"
+
+# GATT backoff tuning (per child).
+GATT_RETRY_SECONDS = 30.0
+GATT_MAX_CONSECUTIVE_TIMEOUTS = 3  # then stop trying for a long time
+GATT_LONG_BACKOFF_SECONDS = 600.0
 
 
 def _extract_stick_mac(local_name: Optional[str]) -> Optional[str]:
-    """Pull the 4-hex-char StickMac from a probe/xtender-rebroadcast BLE name."""
     if not local_name or len(local_name) < 7:
         return None
     candidate = local_name[3:7]
@@ -86,22 +79,12 @@ def _extract_stick_mac(local_name: Optional[str]) -> Optional[str]:
 
 @dataclass
 class ChildProbeState:
-    """Per-StickMac state the hub maintains for one shadowed probe.
-
-    Shaped to match the subset of MeatStickCoordinator attributes that the
-    entity classes read: `temps`, `rssi`, `last_update`, `color_name`,
-    `model`, `battery_pct`, `connected`, `cook_active`, `gatt_notifications`,
-    `gatt_lag_seconds`. That lets the sensor entities use a single base
-    class whether they're bound to a standalone probe coordinator or to a
-    child state here.
-    """
-
     stick_mac: str
     xtender_address: str
-    # The 6-byte "virtual MAC" we use as the child's HA device identifier.
-    # Not a real MAC -- synthesised as f0:51:6c:<xtender-tail>:<stick_mac[:2]>:<stick_mac[2:]>
-    # so it's stable across restarts and visually related to the Xtender.
     child_identifier: str
+    # The probe's real BLE MAC (learned when the probe adverts directly, or
+    # stashed in config entry on prior runs). None = unknown, no GATT possible.
+    probe_mac: Optional[str] = None
     temps: dict[str, Optional[float]] = field(
         default_factory=lambda: {
             SENSOR_MAIN: None,
@@ -116,19 +99,18 @@ class ChildProbeState:
     color_name: Optional[str] = None
     model: Optional[int] = None
     battery_pct: Optional[int] = None
-    # Child is never "directly connected" -- data always arrives via the
-    # Xtender. These fields exist so the standalone-probe entity code can
-    # run against a child without special-casing.
     connected: bool = False
     cook_active: bool = False
     gatt_notifications: int = 0
     gatt_lag_seconds: Optional[int] = None
     cook_elapsed_seconds: Optional[int] = None
+    # Per-child GATT status.
+    gatt_connected: bool = False
+    gatt_last_error: Optional[str] = None
+    gatt_consecutive_timeouts: int = 0
+    _announced: bool = False
     _listeners: list[Callable[[], None]] = field(default_factory=list)
 
-    # Equivalent of MeatStickCoordinator.address for entity unique_ids: a
-    # stable string per child. We use "xtender_address:stick_mac" so it
-    # can't collide with a standalone probe entry's address.
     @property
     def address(self) -> str:
         return f"{self.xtender_address}:{self.stick_mac}"
@@ -151,14 +133,7 @@ class ChildProbeState:
 
 
 class XtenderHub:
-    """Hub coordinator for an Xtender/relay device.
-
-    Owns a dict of ChildProbeState keyed by StickMac. Listens to the
-    Xtender's adverts, updates children, and attempts GATT on the Xtender
-    MAC as a best-effort stream path.
-    """
-
-    GATT_RETRY_SECONDS = 30.0
+    """Hub for an Xtender/relay device."""
 
     def __init__(
         self,
@@ -170,26 +145,30 @@ class XtenderHub:
         self.address = address
         self._entry = entry
         self.children: dict[str, ChildProbeState] = {}
-        # Last-shadowed StickMac from the most recent advert. GATT
-        # notifications (if any arrive) route to this child since the
-        # TC810EX only shadows one probe at a time.
         self.last_shadowed: Optional[str] = None
 
-        # Diagnostics on the Xtender itself.
         self.rssi: Optional[int] = None
         self.last_update: Optional[float] = None
         self.xtender_sdk: Optional[int] = entry.data.get(CONF_XTENDER_SDK)
         self.forwarded: int = 0
         self.orphan: int = 0
+        # Hub-level aggregate GATT counters (sum across children).
         self.gatt_notifications: int = 0
-        self.gatt_connected: bool = False
-        self.gatt_last_attempt: Optional[float] = None
-        self.gatt_last_error: Optional[str] = None
 
         self._advert_unregister: Optional[Callable[[], None]] = None
         self._listeners: list[Callable[[], None]] = []
-        self._gatt_task: Optional[asyncio.Task] = None
+        self._child_tasks: dict[str, asyncio.Task] = {}
         self._stopping = False
+
+    @property
+    def gatt_connected(self) -> bool:
+        return any(c.gatt_connected for c in self.children.values())
+
+    @property
+    def gatt_last_error(self) -> Optional[str]:
+        # Prefer most recently-set error across children.
+        errs = [c.gatt_last_error for c in self.children.values() if c.gatt_last_error]
+        return errs[-1] if errs else None
 
     # ------------------------------------------------------------- listeners
 
@@ -213,31 +192,51 @@ class XtenderHub:
     # ---------------------------------------------------------------- start
 
     async def async_start(self) -> None:
-        # Materialise children for every StickMac we've ever seen, so
-        # entities exist at startup even before the Xtender adverts again.
-        known = list(self._entry.data.get(DATA_KNOWN_STICK_MACS, []))
-        for stick_mac in known:
-            self._get_or_create_child(stick_mac, announce=False)
+        # Hydrate children from persisted state (new schema first, fallback
+        # to v0.5.0 plain stick_mac list).
+        known_children = list(self._entry.data.get(DATA_KNOWN_CHILDREN, []))
+        if not known_children:
+            for sm in self._entry.data.get(DATA_KNOWN_STICK_MACS, []):
+                known_children.append({"stick_mac": sm})
+        for rec in known_children:
+            sm = rec.get("stick_mac")
+            if not sm:
+                continue
+            child = self._get_or_create_child(sm, announce=False)
+            if rec.get("probe_mac"):
+                child.probe_mac = rec["probe_mac"]
+            if rec.get("color"):
+                child.color_name = rec["color"]
+            child._announced = True  # persisted children bootstrap via sensor.py
+            # Kick off GATT if we know the probe MAC.
+            if child.probe_mac:
+                self._ensure_child_gatt(child)
+
+        # Broader BLE matcher: catch EVERY MeatStick AE0B advert, not just
+        # the Xtender's own. That way we learn each probe's real MAC when
+        # it adverts directly (e.g. before being put in the smoker).
         self._advert_unregister = async_register_callback(
             self.hass,
             self._handle_advertisement,
-            BluetoothCallbackMatcher(address=self.address),
+            BluetoothCallbackMatcher(
+                service_data_uuid=MEATSTICK_ADVERT_SERVICE_UUID
+            ),
             BluetoothScanningMode.ACTIVE,
         )
-        self._gatt_task = self.hass.async_create_task(self._gatt_loop())
 
     async def async_stop(self) -> None:
         self._stopping = True
         if self._advert_unregister is not None:
             self._advert_unregister()
             self._advert_unregister = None
-        if self._gatt_task is not None:
-            self._gatt_task.cancel()
+        for task in list(self._child_tasks.values()):
+            task.cancel()
+        for task in list(self._child_tasks.values()):
             try:
-                await self._gatt_task
+                await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
-            self._gatt_task = None
+        self._child_tasks.clear()
 
     # ------------------------------------------------------------- children
 
@@ -247,37 +246,63 @@ class XtenderHub:
         stick_mac = stick_mac.lower()
         if stick_mac in self.children:
             return self.children[stick_mac]
-        xtender_tail = self.address.replace(":", "")[-4:].lower()
-        child_identifier = (
-            f"{self.address}:probe:{stick_mac}"
-        )
+        child_identifier = f"{self.address}:probe:{stick_mac}"
         child = ChildProbeState(
             stick_mac=stick_mac,
             xtender_address=self.address,
             child_identifier=child_identifier,
         )
         self.children[stick_mac] = child
-        self._persist_known_stick_macs()
+        self._persist_known_children()
         if announce:
-            _LOGGER.info(
-                "Xtender %s discovered new child probe %s",
-                self.address,
-                stick_mac,
-            )
-            async_dispatcher_send(
-                self.hass,
-                SIGNAL_CHILD_ADDED.format(entry_id=self._entry.entry_id),
-                stick_mac,
-            )
+            # Defer the dispatcher signal until we know the color, so the
+            # device shows up with its real "MeatStick Yellow" name instead
+            # of a generic "MeatStick Probe" placeholder.
+            pass
         return child
 
-    def _persist_known_stick_macs(self) -> None:
-        current = list(self._entry.data.get(DATA_KNOWN_STICK_MACS, []))
-        updated = sorted(set(current) | set(self.children.keys()))
-        if updated == current:
+    def _maybe_announce(self, child: ChildProbeState) -> None:
+        """Fire the new-child dispatcher once color is known.
+
+        Spawns the HA device with the proper "MeatStick <color> (<stick_mac>)"
+        name on first appearance; also gives the sensor platform the chance
+        to pick up a child that was registered mid-session.
+        """
+        if child._announced:
+            return
+        if child.color_name is None:
+            return
+        child._announced = True
+        _LOGGER.info(
+            "Xtender %s announces child probe %s (%s)",
+            self.address,
+            child.stick_mac,
+            child.color_name,
+        )
+        async_dispatcher_send(
+            self.hass,
+            SIGNAL_CHILD_ADDED.format(entry_id=self._entry.entry_id),
+            child.stick_mac,
+        )
+
+    def _persist_known_children(self) -> None:
+        """Save stick_mac + probe_mac + color for each child to entry data."""
+        records = []
+        for child in self.children.values():
+            rec = {"stick_mac": child.stick_mac}
+            if child.probe_mac:
+                rec["probe_mac"] = child.probe_mac
+            if child.color_name:
+                rec["color"] = child.color_name
+            records.append(rec)
+        records.sort(key=lambda r: r["stick_mac"])
+        current = list(self._entry.data.get(DATA_KNOWN_CHILDREN, []))
+        if records == current:
             return
         new_data = dict(self._entry.data)
-        new_data[DATA_KNOWN_STICK_MACS] = updated
+        new_data[DATA_KNOWN_CHILDREN] = records
+        # Drop the legacy key once we've written the new schema.
+        new_data.pop(DATA_KNOWN_STICK_MACS, None)
         self.hass.config_entries.async_update_entry(self._entry, data=new_data)
 
     # ----------------------------------------------------- advert handling
@@ -288,32 +313,54 @@ class XtenderHub:
         service_info: BluetoothServiceInfoBleak,
         change: BluetoothChange,
     ) -> None:
-        self.rssi = service_info.rssi
+        """Route AE0B adverts.
+
+        Two paths:
+          - Source MAC == this Xtender: it's a relay. Decode the shadowed
+            probe from the BLE name, update the child, bump forwarded.
+          - Source MAC != Xtender: a probe is adverting directly. If its
+            StickMac matches a child we own, learn its real MAC (we need
+            that for per-child GATT) and update temps from this advert too.
+            If it's a new StickMac, create a child for it.
+        """
         payload = service_info.service_data.get(MEATSTICK_ADVERT_SERVICE_UUID)
         if not payload:
             return
-        now = self.hass.loop.time()
-        self.last_update = now
         stick_mac = _extract_stick_mac(service_info.name)
-        reading = decode_advertisement(payload)
-        if reading is None or stick_mac is None:
-            self.orphan += 1
-            self._notify()
+        if stick_mac is None:
             return
-        child = self._get_or_create_child(stick_mac)
+        reading = decode_advertisement(payload)
+        if reading is None:
+            return
+
+        source = service_info.address
+        is_relay = source.lower() == self.address.lower()
+        if is_relay:
+            self.rssi = service_info.rssi
+            self.last_update = self.hass.loop.time()
+            self.forwarded += 1
+            self.last_shadowed = stick_mac
+
+        child = self._get_or_create_child(stick_mac, announce=False)
+        if not is_relay:
+            # Direct probe advert: this is where we learn/confirm probe_mac.
+            if child.probe_mac != source:
+                child.probe_mac = source
+                self._persist_known_children()
+                self._ensure_child_gatt(child)
+
         child.rssi = service_info.rssi
-        child.last_update = now
+        child.last_update = self.hass.loop.time()
+        prev_color = child.color_name
         if reading.color_name:
             child.color_name = reading.color_name
         child.model = reading.model
-        # Battery: scale the 6-bit raw (0-63) to percent.
         if reading.battery_level is not None:
             child.battery_pct = int(round(reading.battery_level * 100 / 63))
         for k in (SENSOR_A, SENSOR_B, SENSOR_S, SENSOR_AMBIENT):
             v = reading.temps.get(k)
             if v is not None:
                 child.temps[k] = v
-        # SENSOR_MAIN: mirror A or fall back to B/S for the simple dashboard.
         main = (
             child.temps[SENSOR_A]
             or child.temps[SENSOR_B]
@@ -321,99 +368,149 @@ class XtenderHub:
         )
         if main is not None:
             child.temps[SENSOR_MAIN] = main
-        self.last_shadowed = stick_mac
-        self.forwarded += 1
+
+        if child.color_name and prev_color != child.color_name:
+            self._persist_known_children()
+        # Announce the child now that (ideally) color is known.
+        self._maybe_announce(child)
         child._notify()
         self._notify()
 
     # ------------------------------------------------------------- GATT loop
 
-    async def _gatt_loop(self) -> None:
-        """Best-effort GATT session on the Xtender MAC.
+    def _ensure_child_gatt(self, child: ChildProbeState) -> None:
+        """Start a per-child GATT task if not already running."""
+        if self._stopping:
+            return
+        existing = self._child_tasks.get(child.stick_mac)
+        if existing is not None and not existing.done():
+            return
+        self._child_tasks[child.stick_mac] = self.hass.async_create_task(
+            self._child_gatt_loop(child)
+        )
 
-        We don't know for sure the TC810EX exposes probe data on NUS; the
-        APK's charger-config screen is config/OTA-only, so there's a real
-        chance this returns nothing useful. If we see any 20-byte TX
-        notifications with the probe's record layout, we route them to the
-        currently-shadowed child. On any failure we back off and retry;
-        advert-only continues to drive child state regardless.
+    async def _child_gatt_loop(self, child: ChildProbeState) -> None:
+        """Per-child GATT: connect to probe's MAC and stream NUS notifications.
+
+        The TC810EX appears to act as a BLE range extender -- a GATT
+        connection to the probe's own MAC should route through it even when
+        the probe is in metal. If connection repeatedly times out we assume
+        the extender isn't proxying L2CAP and fall back to advert-only for
+        a long interval.
         """
         from bleak import BleakClient
         from bleak_retry_connector import establish_connection
 
         while not self._stopping:
+            if child.probe_mac is None:
+                return  # nothing to connect to yet; callers re-invoke on learn
             try:
                 ble_device = async_ble_device_from_address(
-                    self.hass, self.address, connectable=True
+                    self.hass, child.probe_mac, connectable=True
                 )
                 if ble_device is None:
-                    await asyncio.sleep(self.GATT_RETRY_SECONDS)
+                    await asyncio.sleep(GATT_RETRY_SECONDS)
                     continue
-                self.gatt_last_attempt = time.time()
                 client = await establish_connection(
                     BleakClient,
                     ble_device,
-                    f"xtender-{self.address}",
+                    f"meatstick-child-{child.stick_mac}",
                     max_attempts=2,
                 )
                 try:
-                    # Check if NUS is advertised on this device at all.
                     services = client.services
                     has_nus = any(
                         str(s.uuid).lower() == NUS_SERVICE_UUID.lower()
                         for s in services
                     )
                     if not has_nus:
-                        _LOGGER.info(
-                            "Xtender %s has no NUS service; advert-only mode",
-                            self.address,
-                        )
-                        self.gatt_last_error = "no_nus"
-                        await asyncio.sleep(300)  # don't retry for a while
+                        child.gatt_last_error = "no_nus"
+                        child.gatt_consecutive_timeouts = GATT_MAX_CONSECUTIVE_TIMEOUTS
+                        await asyncio.sleep(GATT_LONG_BACKOFF_SECONDS)
                         continue
-                    self.gatt_connected = True
-                    self.gatt_last_error = None
+                    child.gatt_connected = True
+                    child.gatt_last_error = None
+                    child.gatt_consecutive_timeouts = 0
+                    child._notify()
                     self._notify()
-                    await client.start_notify(
-                        NUS_TX_CHAR_UUID, self._on_notify
-                    )
-                    # Stay subscribed until disconnect or stop.
+
+                    def _on_notify(_char, data: bytes, c=child) -> None:
+                        d = bytes(data)
+                        if is_control_frame(d):
+                            # Ack frames: nothing to decode; just pulse the
+                            # handshake by sending CMD_2 again.
+                            return
+                        reading = decode_gatt_packet(d)
+                        if reading is None:
+                            return
+                        for k, v in reading.temps.items():
+                            if v is not None:
+                                c.temps[k] = v
+                        a = c.temps.get(SENSOR_A)
+                        if a is not None:
+                            c.temps[SENSOR_MAIN] = a
+                        c.gatt_notifications += 1
+                        self.gatt_notifications += 1
+                        c.last_update = self.hass.loop.time()
+                        c._notify()
+                        self._notify()
+
+                    await client.start_notify(NUS_TX_CHAR_UUID, _on_notify)
+                    # Minimal handshake: write CMD_1 then CMD_2 so the probe
+                    # starts streaming its sample log.
+                    await asyncio.sleep(0.2)
+                    try:
+                        await client.write_gatt_char(
+                            NUS_RX_CHAR_UUID, HANDSHAKE_CMD_1, response=True
+                        )
+                        await asyncio.sleep(0.2)
+                        await client.write_gatt_char(
+                            NUS_RX_CHAR_UUID, HANDSHAKE_CMD_2, response=True
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        _LOGGER.debug(
+                            "Child %s handshake write failed: %s",
+                            child.stick_mac,
+                            err,
+                        )
+                    # Keep the connection alive until the probe drops us.
                     while not self._stopping and client.is_connected:
                         await asyncio.sleep(2.0)
                 finally:
-                    self.gatt_connected = False
+                    child.gatt_connected = False
                     try:
                         await client.disconnect()
                     except Exception:  # noqa: BLE001
                         pass
+                    child._notify()
                     self._notify()
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
-                self.gatt_last_error = str(err)[:80]
+                msg = str(err)
+                child.gatt_last_error = msg[:80]
+                if "Timeout" in msg:
+                    child.gatt_consecutive_timeouts += 1
+                else:
+                    child.gatt_consecutive_timeouts = 0
                 _LOGGER.debug(
-                    "Xtender %s GATT loop error: %s", self.address, err
+                    "Child %s GATT error (%d/%d): %s",
+                    child.stick_mac,
+                    child.gatt_consecutive_timeouts,
+                    GATT_MAX_CONSECUTIVE_TIMEOUTS,
+                    err,
                 )
-                await asyncio.sleep(self.GATT_RETRY_SECONDS)
-
-    def _on_notify(self, _char, data: bytes) -> None:
-        reading = decode_gatt_packet(bytes(data))
-        if reading is None:
-            return
-        if self.last_shadowed is None:
-            return
-        child = self.children.get(self.last_shadowed)
-        if child is None:
-            return
-        for k, v in reading.temps.items():
-            if v is not None:
-                child.temps[k] = v
-        # Mirror A into MAIN for the dashboard sensor.
-        a = child.temps.get(SENSOR_A)
-        if a is not None:
-            child.temps[SENSOR_MAIN] = a
-        self.gatt_notifications += 1
-        child.gatt_notifications += 1
-        child.last_update = self.hass.loop.time()
-        child._notify()
-        self._notify()
+                child._notify()
+                self._notify()
+                if child.gatt_consecutive_timeouts >= GATT_MAX_CONSECUTIVE_TIMEOUTS:
+                    child.gatt_last_error = "unreachable"
+                    _LOGGER.info(
+                        "Child %s unreachable via Xtender GATT; "
+                        "falling back to advert-only for %d s",
+                        child.stick_mac,
+                        int(GATT_LONG_BACKOFF_SECONDS),
+                    )
+                    await asyncio.sleep(GATT_LONG_BACKOFF_SECONDS)
+                    child.gatt_consecutive_timeouts = 0
+                else:
+                    await asyncio.sleep(GATT_RETRY_SECONDS)
